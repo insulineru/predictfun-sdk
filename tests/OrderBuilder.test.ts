@@ -1,19 +1,17 @@
-import type { BaseWallet } from "ethers";
+import type { WalletClient, Transport, Chain, Account } from "viem";
 import type { Book } from "../src/Types";
-import { parseEther, ZeroAddress } from "ethers";
+import { parseEther, zeroAddress } from "viem";
 import { OrderBuilder } from "../src/OrderBuilder";
 import { ChainId, Side, SignatureType } from "../src/Constants";
 import { InvalidQuantityError, InvalidExpirationError, MissingSignerError } from "../src/Errors";
 
-const mockSigner = {
-  provider: {
-    _isMulticallProvider: true,
+const mockWalletClient = {
+  account: {
+    address: "0x0000000000000000000000000000000000000000",
   },
   signTypedData: jest.fn().mockResolvedValue("0xmocksignature"),
-  connect: jest.fn().mockReturnValue({
-    signTypedData: jest.fn().mockResolvedValue("0xmocksignature"),
-  }),
-} as unknown as BaseWallet;
+  signMessage: jest.fn().mockResolvedValue("0xmocksignature"),
+} as unknown as WalletClient<Transport, Chain, Account>;
 
 const toWei = (amount: number) => parseEther(amount.toString());
 const generateSalt = () => "1234";
@@ -22,7 +20,7 @@ describe("OrderBuilder", () => {
   let orderBuilder: OrderBuilder;
 
   beforeAll(async () => {
-    orderBuilder = await OrderBuilder.make(ChainId.BnbMainnet, mockSigner, { generateSalt });
+    orderBuilder = await OrderBuilder.make(ChainId.BnbMainnet, mockWalletClient, { generateSalt });
   });
 
   describe("getLimitOrderAmounts", () => {
@@ -210,7 +208,7 @@ describe("OrderBuilder", () => {
       expect(order.nonce).toBe("0");
       expect(order.maker).toBe("0xsigner");
       expect(order.signer).toBe("0xsigner");
-      expect(order.taker).toBe(ZeroAddress);
+      expect(order.taker).toBe(zeroAddress);
       expect(order.tokenId).toBe("123");
       expect(order.makerAmount).toBe(toWei(10).toString());
       expect(order.takerAmount).toBe(toWei(5).toString());
@@ -234,7 +232,7 @@ describe("OrderBuilder", () => {
       expect(order.nonce).toBe("2");
       expect(order.maker).toBe("0xsigner");
       expect(order.signer).toBe("0xsigner");
-      expect(order.taker).toBe(ZeroAddress);
+      expect(order.taker).toBe(zeroAddress);
       expect(order.tokenId).toBe("456");
       expect(order.makerAmount).toBe(toWei(5).toString());
       expect(order.takerAmount).toBe(toWei(10).toString());
@@ -263,7 +261,7 @@ describe("OrderBuilder", () => {
     const order = orderBuilder.buildOrder("LIMIT", {
       side: Side.BUY,
       nonce: "1",
-      signer: ZeroAddress,
+      signer: zeroAddress,
       tokenId: "123",
       makerAmount: toWei(10),
       takerAmount: toWei(5),
@@ -306,11 +304,11 @@ describe("OrderBuilder", () => {
   });
 
   const _signerIsNotProvidedTest = async (isNegRisk: boolean, isYieldBearing: boolean) => {
-    const orderBuilderWithoutSigner = await OrderBuilder.make(ChainId.BnbMainnet);
+    const orderBuilderWithoutSigner = OrderBuilder.make(ChainId.BnbMainnet);
     const order = orderBuilderWithoutSigner.buildOrder("LIMIT", {
       side: Side.BUY,
       nonce: "1",
-      signer: ZeroAddress,
+      signer: zeroAddress,
       tokenId: "123",
       makerAmount: toWei(10),
       takerAmount: toWei(5),
@@ -327,7 +325,7 @@ describe("OrderBuilder", () => {
       const order = orderBuilder.buildOrder("LIMIT", {
         side: Side.BUY,
         nonce: "1",
-        signer: ZeroAddress,
+        signer: zeroAddress,
         tokenId: "123",
         makerAmount: toWei(10),
         takerAmount: toWei(5),
@@ -364,7 +362,7 @@ describe("OrderBuilder", () => {
     const order = orderBuilder.buildOrder("LIMIT", {
       side: Side.BUY,
       nonce: "1",
-      signer: ZeroAddress,
+      signer: zeroAddress,
       tokenId: "123",
       makerAmount: toWei(10),
       takerAmount: toWei(5),
