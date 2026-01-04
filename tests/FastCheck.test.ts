@@ -1,12 +1,15 @@
-import { parseEther, type BaseWallet } from "ethers";
+import type { WalletClient, Transport, Chain, Account } from "viem";
+import { parseEther } from "viem";
 import fc from "fast-check";
 import { Side, OrderBuilder, ChainId } from "../src";
 
-const mockSigner = {
-  connect: jest.fn().mockReturnValue({
-    signTypedData: jest.fn().mockResolvedValue("0xmocksignature"),
-  }),
-} as unknown as BaseWallet;
+const mockWalletClient = {
+  account: {
+    address: "0x0000000000000000000000000000000000000000",
+  },
+  signTypedData: jest.fn().mockResolvedValue("0xmocksignature"),
+  signMessage: jest.fn().mockResolvedValue("0xmocksignature"),
+} as unknown as WalletClient<Transport, Chain, Account>;
 
 fc.configureGlobal({ ...fc.readConfigureGlobal(), numRuns: 10_000 });
 
@@ -14,7 +17,7 @@ describe("OrderBuilder", () => {
   let orderBuilder: OrderBuilder;
 
   beforeAll(async () => {
-    orderBuilder = await OrderBuilder.make(ChainId.BnbMainnet, mockSigner, { generateSalt: () => "1234" });
+    orderBuilder = await OrderBuilder.make(ChainId.BnbMainnet, mockWalletClient, { generateSalt: () => "1234" });
   });
 
   /**

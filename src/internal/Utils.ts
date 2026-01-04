@@ -1,28 +1,56 @@
-import type { BaseContract, BaseWallet, InterfaceAbi, Provider, TypedDataDomain } from "ethers";
-import { AbiCoder, concat, Contract, hexlify, Interface, keccak256, TypedDataEncoder } from "ethers";
+import type { Abi, Address, Hex, TypedDataDomain, PublicClient, WalletClient, GetContractReturnType } from "viem";
+import { concat, domainSeparator, encodeAbiParameters, getContract, keccak256, toHex } from "viem";
 
-export function makeContract<T extends BaseContract>(address: string, abi: InterfaceAbi) {
-  return (signerOrProvider: BaseWallet | Provider): { contract: T; codec: Interface } => {
-    const codec = new Interface(abi);
-    const contract = new Contract(address, codec).connect(signerOrProvider) as T;
-
-    return { contract, codec };
+/**
+ * Creates a contract accessor function that returns the contract instance with a given client.
+ *
+ * @template TAbi - The ABI type for the contract.
+ * @param {Address} address - The contract address.
+ * @param {TAbi} abi - The contract ABI.
+ * @returns A function that takes a client and returns the contract instance.
+ */
+export function makeContract<TAbi extends Abi>(address: Address, abi: TAbi) {
+  return <TClient extends PublicClient | WalletClient>(
+    client: TClient,
+  ): GetContractReturnType<TAbi, TClient, Address> => {
+    return getContract({
+      address,
+      abi,
+      client,
+    }) as GetContractReturnType<TAbi, TClient, Address>;
   };
 }
 
-export function hashKernelMessage(messageHash: string) {
-  const codec = new AbiCoder();
-  const encoder = new TextEncoder();
-
-  const value = encoder.encode("Kernel(bytes32 hash)");
-  return keccak256(codec.encode(["bytes32", "bytes32"], [keccak256(hexlify(value)), messageHash]));
+/**
+ * Hashes a message for the Kernel smart wallet.
+ *
+ * @param {Hex} messageHash - The message hash to wrap.
+ * @returns {Hex} The wrapped message hash.
+ */
+export function hashKernelMessage(messageHash: Hex): Hex {
+  const kernelTypeHash = keccak256(toHex("Kernel(bytes32 hash)", { size: undefined }));
+  const encoded = encodeAbiParameters(
+    [
+      { type: "bytes32", name: "typeHash" },
+      { type: "bytes32", name: "hash" },
+    ],
+    [kernelTypeHash, messageHash],
+  );
+  return keccak256(encoded);
 }
 
-export function eip712WrapHash(messageHash: string, domain: TypedDataDomain) {
-  const domainSeparator = TypedDataEncoder.hashDomain(domain);
+/**
+ * Wraps a message hash with EIP-712 domain separator for Kernel smart wallet.
+ *
+ * @param {Hex} messageHash - The message hash to wrap.
+ * @param {TypedDataDomain} domain - The EIP-712 domain.
+ * @returns {Hex} The EIP-712 wrapped hash.
+ */
+export function eip712WrapHash(messageHash: Hex, domain: TypedDataDomain): Hex {
+  const domainHash = domainSeparator({ domain });
   const finalMessageHash = hashKernelMessage(messageHash);
 
-  return keccak256(concat(["0x1901", domainSeparator, finalMessageHash]));
+  return keccak256(concat(["0x1901", domainHash, finalMessageHash]));
 }
 
 /**

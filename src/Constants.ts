@@ -1,6 +1,7 @@
 import type { Addresses } from "./Types";
-import type { TypedDataDomain } from "ethers";
-import { JsonRpcProvider } from "ethers";
+import type { TypedDataDomain, Chain, PublicClient, Transport, HttpTransport } from "viem";
+import { createPublicClient, http } from "viem";
+import { bsc, bscTestnet } from "viem/chains";
 
 export const MAX_SALT = 2_147_483_648;
 export const FIVE_MINUTES_SECONDS = 60 * 5;
@@ -66,10 +67,22 @@ export const AddressesByChainId = {
   },
 } satisfies Record<ChainId, Addresses>;
 
-export const ProviderByChainId = {
-  [ChainId.BnbMainnet]: new JsonRpcProvider("https://bsc-dataseed.bnbchain.org/"),
-  [ChainId.BnbTestnet]: new JsonRpcProvider("https://bsc-testnet-dataseed.bnbchain.org/"),
-} satisfies Record<ChainId, JsonRpcProvider>;
+export const ChainByChainId = {
+  [ChainId.BnbMainnet]: bsc,
+  [ChainId.BnbTestnet]: bscTestnet,
+} satisfies Record<ChainId, Chain>;
+
+/**
+ * Creates a public client for the given chain ID.
+ * Users can provide their own transport for custom RPC endpoints.
+ */
+export function createClientForChain(chainId: ChainId, transport?: Transport): PublicClient<HttpTransport, Chain> {
+  const chain = ChainByChainId[chainId];
+  return createPublicClient({
+    chain,
+    transport: transport ?? http(),
+  }) as PublicClient<HttpTransport, Chain>;
+}
 
 export const PROTOCOL_NAME = "predict.fun CTF Exchange";
 export const PROTOCOL_VERSION = "1";

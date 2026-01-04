@@ -6,7 +6,6 @@ import type {
   OrderStrategy,
   MarketHelperInput,
   Book,
-  DepthLevel,
   OrderAmounts,
   ProcessedBookAmounts,
   SignedOrder,
@@ -14,7 +13,6 @@ import type {
   Erc1155Approval,
   Erc20Approval,
   Approval,
-  MulticallContracts,
   TransactionResult,
   CancelOrdersOptions,
   RedeemPositionsOptions,
@@ -24,33 +22,26 @@ import type {
   MarketHelperValueInput,
   LogLevel,
   CtfIdentifier,
+  DepthLevel,
 } from "./Types";
-import type { AbstractProvider, BaseWallet, BigNumberish, Interface } from "ethers";
+import type { PublicClient, WalletClient, Transport, Chain, Account, Hex } from "viem";
 import type { ChainId } from "./Constants";
-import type {
-  ConditionalTokens,
-  CTFExchange,
-  NegRiskAdapter,
-  NegRiskCtfExchange,
-  ECDSAValidator,
-  ERC20,
-  Kernel,
-} from "./typechain";
-import type { OrderStruct } from "./typechain/CTFExchange";
-import type { ContractFunction, Optional } from "./internal/Types";
+import type { Optional } from "./internal/Types";
 import {
-  concat,
-  hashMessage,
-  MaxInt256,
-  MaxUint256,
   parseEther,
-  toBeHex,
-  TypedDataEncoder,
-  ZeroAddress,
-  ZeroHash,
-} from "ethers";
-import { MulticallWrapper } from "ethers-multicall-provider";
-import { makeContract, eip712WrapHash, retainSignificantDigits } from "./internal/Utils";
+  zeroAddress,
+  zeroHash,
+  maxInt256,
+  maxUint256,
+  concat,
+  pad,
+  toHex,
+  hashTypedData,
+  encodeFunctionData,
+  hashMessage,
+  getContract,
+} from "viem";
+import { eip712WrapHash, retainSignificantDigits } from "./internal/Utils";
 import {
   FailedOrderSignError,
   FailedTypedDataEncoderError,
@@ -72,7 +63,7 @@ import {
   KernelDomainByChainId,
   MAX_SALT,
   FIVE_MINUTES_SECONDS,
-  ProviderByChainId,
+  createClientForChain,
 } from "./Constants";
 import {
   ConditionalTokensAbi,
@@ -99,6 +90,10 @@ interface OrderBuilderOptions {
   predictAccount?: Address;
   generateSalt?: () => string;
   logLevel?: LogLevel;
+  /**
+   * Optional custom transport for the public client (e.g., custom RPC URL).
+   */
+  transport?: Transport;
 }
 
 /**
@@ -110,128 +105,174 @@ export const generateOrderSalt = (): string => {
   return String(Math.round(Math.random() * MAX_SALT));
 };
 
+// Contract instance type that includes both read and write methods
+// Using mapped types that always return defined functions to avoid "possibly undefined" errors
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ReadMethods = { [K: string]: (...args: any[]) => Promise<any> };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type WriteMethods = { [K: string]: (...args: any[]) => Promise<Hex> };
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+interface ContractInstance<TAbi extends readonly any[] = readonly any[]> {
+  address: Address;
+  abi: TAbi;
+  read: ReadMethods;
+  write: WriteMethods;
+}
+
+type CTFExchangeContract = ContractInstance<typeof CTFExchangeAbi>;
+type NegRiskCtfExchangeContract = ContractInstance<typeof NegRiskCtfExchangeAbi>;
+type NegRiskAdapterContract = ContractInstance<typeof NegRiskAdapterAbi>;
+type ConditionalTokensContract = ContractInstance<typeof ConditionalTokensAbi>;
+type YieldBearingConditionalTokensContract = ContractInstance<typeof YieldBearingConditionalTokensAbi>;
+type ERC20Contract = ContractInstance<typeof ERC20Abi>;
+type KernelContract = ContractInstance<typeof KernelAbi>;
+type ECDSAValidatorContract = ContractInstance<typeof ECDSAValidatorAbi>;
+
+/**
+ * Contract instances used by the OrderBuilder.
+ */
+interface ContractInstances {
+  YIELD_BEARING_CTF_EXCHANGE: CTFExchangeContract;
+  YIELD_BEARING_NEG_RISK_CTF_EXCHANGE: NegRiskCtfExchangeContract;
+  YIELD_BEARING_NEG_RISK_ADAPTER: NegRiskAdapterContract;
+  YIELD_BEARING_CONDITIONAL_TOKENS: YieldBearingConditionalTokensContract;
+  YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS: ConditionalTokensContract;
+
+  CTF_EXCHANGE: CTFExchangeContract;
+  NEG_RISK_CTF_EXCHANGE: NegRiskCtfExchangeContract;
+  NEG_RISK_ADAPTER: NegRiskAdapterContract;
+  CONDITIONAL_TOKENS: ConditionalTokensContract;
+  NEG_RISK_CONDITIONAL_TOKENS: ConditionalTokensContract;
+
+  USDT: ERC20Contract;
+  KERNEL: KernelContract;
+  ECDSA_VALIDATOR: ECDSAValidatorContract;
+}
+
 /**
  * Helper class to build orders.
  *
  * To create a new instance of the `OrderBuilder` class, call the async `make` method.
  */
 export class OrderBuilder {
-  private readonly executionMode = ZeroHash;
+  private readonly executionMode: Hex = zeroHash;
 
   /**
    * Initializes a new instance of the OrderBuilder class.
    *
    * @param {ChainId} chainId - The chain ID for the network.
-   * @param {undefined} - Do not pass a signer, no contract functionality will be available.
+   * @param {undefined} - Do not pass a wallet client, no contract functionality will be available.
    * @returns {OrderBuilder} A new OrderBuilder instance without contract functionality.
    */
-  static make(chainId: ChainId, signer?: undefined, options?: OrderBuilderOptions): OrderBuilder;
+  static make(chainId: ChainId, walletClient?: undefined, options?: OrderBuilderOptions): OrderBuilder;
   /**
    * Initializes a new instance of the OrderBuilder class with contract functionality.
    *
    * @param {ChainId} chainId - The chain ID for the network.
-   * @param {BaseWallet} signer - Signer object for signing orders. This will cause the method to return a promise.
+   * @param {WalletClient} walletClient - Wallet client for signing orders.
    * @param {OrderBuilderOptions} [options] - Optional order configuration options.
    * @returns {Promise<OrderBuilder>} A new OrderBuilder instance with contract functionality.
    */
-  static make(chainId: ChainId, signer: BaseWallet, options?: OrderBuilderOptions): Promise<OrderBuilder>;
   static make(
     chainId: ChainId,
-    signer: BaseWallet | undefined,
+    walletClient: WalletClient<Transport, Chain, Account>,
+    options?: OrderBuilderOptions,
+  ): Promise<OrderBuilder>;
+  static make(
+    chainId: ChainId,
+    walletClient: WalletClient<Transport, Chain, Account> | undefined,
     options?: OrderBuilderOptions,
   ): OrderBuilder | Promise<OrderBuilder> {
-    let contracts: MulticallContracts | undefined = undefined;
+    let contracts: ContractInstances | undefined = undefined;
     const addresses = options?.addresses ?? AddressesByChainId[chainId];
     const generateSalt = options?.generateSalt ?? generateOrderSalt;
     const precision = options?.precision ? 10n ** BigInt(options.precision) : BigInt(1e18);
     const predictAccount = options?.predictAccount;
     const logger = new Logger(options?.logLevel);
 
-    let signerWallet = signer;
+    // Create public client for read operations
+    const publicClient = createClientForChain(chainId, options?.transport);
 
-    if (signerWallet) {
-      const provider = signerWallet.provider ?? ProviderByChainId[chainId];
-      const multicallProvider = MulticallWrapper.wrap(provider as AbstractProvider);
+    if (walletClient) {
+      const client = { public: publicClient, wallet: walletClient };
 
-      if (!signerWallet.provider) {
-        signerWallet = signerWallet.connect(provider);
-      }
-
-      // yield-bearing contracts
-      const yieldBearingCtfExchange = makeContract<CTFExchange>(addresses.YIELD_BEARING_CTF_EXCHANGE, CTFExchangeAbi);
-      const yieldBearingNegRiskCtfExchange = makeContract<NegRiskCtfExchange>(
-        addresses.YIELD_BEARING_NEG_RISK_CTF_EXCHANGE,
-        NegRiskCtfExchangeAbi,
-      );
-      const yieldBearingNegRiskAdapter = makeContract<NegRiskAdapter>(
-        addresses.YIELD_BEARING_NEG_RISK_ADAPTER,
-        NegRiskAdapterAbi,
-      );
-      const yieldBearingConditionalTokens = makeContract<ConditionalTokens>(
-        addresses.YIELD_BEARING_CONDITIONAL_TOKENS,
-        YieldBearingConditionalTokensAbi,
-      );
-      const yieldBearingNegRiskConditionalTokens = makeContract<ConditionalTokens>(
-        addresses.YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS,
-        ConditionalTokensAbi,
-      );
-
-      // non yield-bearing contracts
-      const ctfExchange = makeContract<CTFExchange>(addresses.CTF_EXCHANGE, CTFExchangeAbi);
-      const negRiskAdapter = makeContract<NegRiskAdapter>(addresses.NEG_RISK_ADAPTER, NegRiskAdapterAbi);
-      const conditionalTokens = makeContract<ConditionalTokens>(addresses.CONDITIONAL_TOKENS, ConditionalTokensAbi);
-      const negRiskConditionalTokens = makeContract<ConditionalTokens>(
-        addresses.NEG_RISK_CONDITIONAL_TOKENS,
-        ConditionalTokensAbi,
-      );
-      const negRiskCtfExchange = makeContract<NegRiskCtfExchange>(
-        addresses.NEG_RISK_CTF_EXCHANGE,
-        NegRiskCtfExchangeAbi,
-      );
-
-      const usdt = makeContract<ERC20>(addresses.USDT, ERC20Abi);
-      const kernel = makeContract<Kernel>(predictAccount ?? addresses.KERNEL, KernelAbi);
-      const validator = makeContract<ECDSAValidator>(addresses.ECDSA_VALIDATOR, ECDSAValidatorAbi);
-
+      // Cast to ContractInstances - viem's getContract returns contracts with read/write methods
+      // but TypeScript's inference is overly conservative about their presence
       contracts = {
-        YIELD_BEARING_CTF_EXCHANGE: yieldBearingCtfExchange(signerWallet),
-        YIELD_BEARING_NEG_RISK_CTF_EXCHANGE: yieldBearingNegRiskCtfExchange(signerWallet),
-        YIELD_BEARING_NEG_RISK_ADAPTER: yieldBearingNegRiskAdapter(signerWallet),
-        YIELD_BEARING_CONDITIONAL_TOKENS: yieldBearingConditionalTokens(signerWallet),
-        YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS: yieldBearingNegRiskConditionalTokens(signerWallet),
+        YIELD_BEARING_CTF_EXCHANGE: getContract({
+          address: addresses.YIELD_BEARING_CTF_EXCHANGE as Address,
+          abi: CTFExchangeAbi,
+          client,
+        }),
+        YIELD_BEARING_NEG_RISK_CTF_EXCHANGE: getContract({
+          address: addresses.YIELD_BEARING_NEG_RISK_CTF_EXCHANGE as Address,
+          abi: NegRiskCtfExchangeAbi,
+          client,
+        }),
+        YIELD_BEARING_NEG_RISK_ADAPTER: getContract({
+          address: addresses.YIELD_BEARING_NEG_RISK_ADAPTER as Address,
+          abi: NegRiskAdapterAbi,
+          client,
+        }),
+        YIELD_BEARING_CONDITIONAL_TOKENS: getContract({
+          address: addresses.YIELD_BEARING_CONDITIONAL_TOKENS as Address,
+          abi: YieldBearingConditionalTokensAbi,
+          client,
+        }),
+        YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS: getContract({
+          address: addresses.YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS as Address,
+          abi: ConditionalTokensAbi,
+          client,
+        }),
 
-        CTF_EXCHANGE: ctfExchange(signerWallet),
-        NEG_RISK_CTF_EXCHANGE: negRiskCtfExchange(signerWallet),
-        NEG_RISK_ADAPTER: negRiskAdapter(signerWallet),
-        CONDITIONAL_TOKENS: conditionalTokens(signerWallet),
-        NEG_RISK_CONDITIONAL_TOKENS: negRiskConditionalTokens(signerWallet),
+        CTF_EXCHANGE: getContract({
+          address: addresses.CTF_EXCHANGE as Address,
+          abi: CTFExchangeAbi,
+          client,
+        }),
+        NEG_RISK_CTF_EXCHANGE: getContract({
+          address: addresses.NEG_RISK_CTF_EXCHANGE as Address,
+          abi: NegRiskCtfExchangeAbi,
+          client,
+        }),
+        NEG_RISK_ADAPTER: getContract({
+          address: addresses.NEG_RISK_ADAPTER as Address,
+          abi: NegRiskAdapterAbi,
+          client,
+        }),
+        CONDITIONAL_TOKENS: getContract({
+          address: addresses.CONDITIONAL_TOKENS as Address,
+          abi: ConditionalTokensAbi,
+          client,
+        }),
+        NEG_RISK_CONDITIONAL_TOKENS: getContract({
+          address: addresses.NEG_RISK_CONDITIONAL_TOKENS as Address,
+          abi: ConditionalTokensAbi,
+          client,
+        }),
 
-        USDT: usdt(signerWallet),
-        KERNEL: kernel(signerWallet),
-        ECDSA_VALIDATOR: validator(signerWallet),
-        multicall: {
-          YIELD_BEARING_CTF_EXCHANGE: yieldBearingCtfExchange(multicallProvider),
-          YIELD_BEARING_NEG_RISK_CTF_EXCHANGE: yieldBearingNegRiskCtfExchange(multicallProvider),
-          YIELD_BEARING_NEG_RISK_ADAPTER: yieldBearingNegRiskAdapter(multicallProvider),
-          YIELD_BEARING_CONDITIONAL_TOKENS: yieldBearingConditionalTokens(multicallProvider),
-          YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS: yieldBearingNegRiskConditionalTokens(multicallProvider),
-
-          CTF_EXCHANGE: ctfExchange(multicallProvider),
-          NEG_RISK_CTF_EXCHANGE: negRiskCtfExchange(multicallProvider),
-          NEG_RISK_ADAPTER: negRiskAdapter(multicallProvider),
-          CONDITIONAL_TOKENS: conditionalTokens(multicallProvider),
-          NEG_RISK_CONDITIONAL_TOKENS: negRiskConditionalTokens(multicallProvider),
-
-          USDT: usdt(multicallProvider),
-          KERNEL: kernel(multicallProvider),
-          ECDSA_VALIDATOR: validator(multicallProvider),
-        },
-      };
+        USDT: getContract({
+          address: addresses.USDT as Address,
+          abi: ERC20Abi,
+          client,
+        }),
+        KERNEL: getContract({
+          address: (predictAccount ?? addresses.KERNEL) as Address,
+          abi: KernelAbi,
+          client,
+        }),
+        ECDSA_VALIDATOR: getContract({
+          address: addresses.ECDSA_VALIDATOR as Address,
+          abi: ECDSAValidatorAbi,
+          client,
+        }),
+      } as unknown as ContractInstances;
 
       if (predictAccount) {
-        const contract = contracts.ECDSA_VALIDATOR.contract;
-        return contract.ecdsaValidatorStorage(predictAccount).then((owner) => {
-          if (owner !== signerWallet?.address) {
+        const contract = contracts.ECDSA_VALIDATOR;
+        return contract.read.ecdsaValidatorStorage([predictAccount]).then((owner) => {
+          if (owner !== walletClient.account.address) {
             throw new InvalidSignerError();
           }
 
@@ -241,7 +282,8 @@ export class OrderBuilder {
             addresses,
             generateSalt,
             logger,
-            signer,
+            publicClient,
+            walletClient,
             predictAccount,
             contracts,
           );
@@ -249,7 +291,17 @@ export class OrderBuilder {
       }
     }
 
-    return new OrderBuilder(chainId, precision, addresses, generateSalt, logger, signer, predictAccount, contracts);
+    return new OrderBuilder(
+      chainId,
+      precision,
+      addresses,
+      generateSalt,
+      logger,
+      publicClient,
+      walletClient,
+      predictAccount,
+      contracts,
+    );
   }
 
   constructor(
@@ -258,9 +310,10 @@ export class OrderBuilder {
     private readonly addresses: Addresses,
     private readonly generateOrderSalt: () => string,
     private readonly logger: Logger,
-    private readonly signer?: BaseWallet,
+    private readonly publicClient: PublicClient,
+    private readonly walletClient?: WalletClient<Transport, Chain, Account>,
     private readonly predictAccount?: Address,
-    readonly contracts?: MulticallContracts,
+    readonly contracts?: ContractInstances,
   ) {}
 
   /**
@@ -268,28 +321,21 @@ export class OrderBuilder {
    *
    * @private
    * @async
-   * @param {ContractFunction<T>} fn - The contract function to execute.
-   * @param {...T} args - The arguments to pass to the contract function.
+   * @param {Function} writeFn - The contract write function to execute.
    * @returns {Promise<TransactionResult>} The result of the transaction.
    *
    * @throws {MissingSignerError} If a `signer` was not provided when instantiating the `OrderBuilder`.
    */
-  private async handleTransaction<T extends unknown[]>(
-    fn: ContractFunction<T>,
-    ...args: T
-  ): Promise<TransactionResult> {
-    if (this.contracts === undefined) {
+  private async handleTransaction(writeFn: () => Promise<Hex>): Promise<TransactionResult> {
+    if (this.contracts === undefined || this.walletClient === undefined) {
       throw new MissingSignerError();
     }
 
     try {
-      const estimatedGas = await fn.estimateGas(...args);
-      const transactionArgs = [...args, { gasLimit: (estimatedGas * 125n) / 100n }] as T;
+      const hash = await writeFn();
+      const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
 
-      const tx = await fn(...transactionArgs);
-      const receipt = await tx.wait(1);
-
-      return receipt?.status === 1 ? { success: true, receipt } : { success: false, receipt };
+      return receipt.status === "success" ? { success: true, receipt } : { success: false, receipt };
     } catch (error) {
       return { success: false, cause: error as Error };
     }
@@ -299,13 +345,13 @@ export class OrderBuilder {
    * Helper function to encode the calldata for the `execute` function.
    *
    * @private
-   * @param {string} to - The address of the contract to execute the calldata on.
-   * @param {string} calldata - The calldata to execute.
+   * @param {Address} to - The address of the contract to execute the calldata on.
+   * @param {Hex} calldata - The calldata to execute.
    * @param {bigint} [value] - The value to send with the calldata. Defaults to 0.
-   * @returns {string} The encoded calldata.
+   * @returns {Hex} The encoded calldata.
    */
-  private encodeExecutionCalldata(to: string, calldata: string, value: bigint = 0n): string {
-    return concat([to, toBeHex(value, 32), calldata]);
+  private encodeExecutionCalldata(to: Address, calldata: Hex, value: bigint = 0n): Hex {
+    return concat([to, pad(toHex(value), { size: 32 }), calldata]);
   }
 
   /**
@@ -355,14 +401,18 @@ export class OrderBuilder {
    * @throws {MissingSignerError} If a `signer` was not provided when instantiating the `OrderBuilder`.
    */
   private getApprovalOps(key: keyof Addresses, type: "ERC1155" | "ERC20", ctfIdentifier?: CtfIdentifier): Approval {
-    const address = this.addresses[key];
+    const address = this.addresses[key] as Address;
 
-    if (this.contracts === undefined) {
+    if (this.contracts === undefined || this.walletClient === undefined) {
       throw new MissingSignerError();
     }
 
+    const contracts = this.contracts;
+    const walletClient = this.walletClient;
+
     if (this.predictAccount) {
-      const kernel = this.contracts.KERNEL.contract;
+      const kernel = contracts.KERNEL;
+      const predictAccountAddress = this.predictAccount;
 
       switch (type) {
         case "ERC1155": {
@@ -370,28 +420,38 @@ export class OrderBuilder {
             throw new Error("ctfIdentifier is required for ERC1155 approvals");
           }
 
-          const { contract, codec } = this.contracts[ctfIdentifier];
+          const contract = contracts[ctfIdentifier];
+          const ctfAddress = this.addresses[ctfIdentifier] as Address;
 
           return {
-            isApprovedForAll: () => contract.isApprovedForAll(this.predictAccount!, address),
+            isApprovedForAll: () => contract.read.isApprovedForAll([predictAccountAddress, address]),
             setApprovalForAll: (approved: boolean = true) => {
-              const encoded = codec.encodeFunctionData("setApprovalForAll", [address, approved]);
-              const calldata = this.encodeExecutionCalldata(this.addresses[ctfIdentifier], encoded);
+              const encoded = encodeFunctionData({
+                abi: ConditionalTokensAbi,
+                functionName: "setApprovalForAll",
+                args: [address, approved],
+              });
+              const calldata = this.encodeExecutionCalldata(ctfAddress, encoded);
 
-              return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+              return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
             },
           };
         }
         case "ERC20": {
-          const { contract, codec } = this.contracts.USDT;
+          const contract = contracts.USDT;
+          const usdtAddress = this.addresses.USDT as Address;
 
           return {
-            allowance: () => contract.allowance(this.predictAccount!, address),
-            approve: (amount: bigint = MaxUint256) => {
-              const encoded = codec.encodeFunctionData("approve", [address, amount]);
-              const calldata = this.encodeExecutionCalldata(this.addresses.USDT, encoded);
+            allowance: () => contract.read.allowance([predictAccountAddress, address]),
+            approve: (amount: bigint = maxUint256) => {
+              const encoded = encodeFunctionData({
+                abi: ERC20Abi,
+                functionName: "approve",
+                args: [address, amount],
+              });
+              const calldata = this.encodeExecutionCalldata(usdtAddress, encoded);
 
-              return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+              return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
             },
           };
         }
@@ -403,20 +463,23 @@ export class OrderBuilder {
             throw new Error("ctfIdentifier is required for ERC1155 approvals");
           }
 
-          const contract = this.contracts[ctfIdentifier].contract;
+          const contract = contracts[ctfIdentifier];
+          const walletAddress = walletClient.account.address;
 
           return {
-            isApprovedForAll: () => contract.isApprovedForAll(this.signer!.address, address),
+            isApprovedForAll: () => contract.read.isApprovedForAll([walletAddress, address]),
             setApprovalForAll: (approved: boolean = true) =>
-              this.handleTransaction(contract.setApprovalForAll, address, approved),
+              this.handleTransaction(() => contract.write.setApprovalForAll([address, approved])),
           };
         }
         case "ERC20": {
-          const contract = this.contracts.USDT.contract;
+          const contract = contracts.USDT;
+          const walletAddress = walletClient.account.address;
 
           return {
-            allowance: () => contract.allowance(this.signer!.address, address),
-            approve: (amount: bigint = MaxUint256) => this.handleTransaction(contract.approve, address, amount),
+            allowance: () => contract.read.allowance([walletAddress, address]),
+            approve: (amount: bigint = maxUint256) =>
+              this.handleTransaction(() => contract.write.approve([address, amount])),
           };
         }
       }
@@ -552,25 +615,25 @@ export class OrderBuilder {
    * Fetches the USDT balance of the connected account or a specific address.
    *
    * @param {"USDT"} [token="USDT"] - The token to fetch the balance for.
-   * @param {string | undefined} address - The address to fetch the balance for.
+   * @param {Address | undefined} address - The address to fetch the balance for.
    * @returns {Promise<bigint>} The USDT balance for the signer or address.
    */
-  async balanceOf(token: "USDT" = "USDT", address?: string): Promise<bigint> {
-    if (!this.contracts) {
+  async balanceOf(token: "USDT" = "USDT", address?: Address): Promise<bigint> {
+    if (!this.contracts || !this.walletClient) {
       throw new MissingSignerError();
     }
 
-    const { contract } = this.contracts[token];
-    const signer = this.predictAccount ?? this.signer!.address;
+    const contract = this.contracts[token];
+    const signer = this.predictAccount ?? this.walletClient.account.address;
 
-    return contract.balanceOf(address ?? signer);
+    return contract.read.balanceOf([address ?? signer]);
   }
 
   /**
    * Redeems positions for a given condition ID and index set.
    *
    * @param {RedeemPositionsOptions} options - The options for redeeming positions.
-   * @param {string} options.conditionId - The condition ID to redeem positions for.
+   * @param {Hex} options.conditionId - The condition ID to redeem positions for.
    * @param {1 | 2} options.indexSet - The index set to redeem positions for.
    * @param {bigint} [options.amount] - The amount of tokens to redeem. Required for NegRisk markets.
    * @param {boolean} options.isNegRisk - Whether this is a NegRisk market.
@@ -583,9 +646,11 @@ export class OrderBuilder {
   async redeemPositions(options: RedeemPositionsOptions): Promise<TransactionResult> {
     const { conditionId, indexSet, amount, isNegRisk, isYieldBearing } = options;
 
-    if (!this.contracts) {
+    if (!this.contracts || !this.walletClient) {
       throw new MissingSignerError();
     }
+
+    const contracts = this.contracts;
 
     if (isNegRisk) {
       if (amount === undefined) {
@@ -593,35 +658,41 @@ export class OrderBuilder {
       }
 
       const identifier = isYieldBearing ? "YIELD_BEARING_NEG_RISK_ADAPTER" : "NEG_RISK_ADAPTER";
-      const { contract, codec } = this.contracts[identifier];
-      const amounts = indexSet === 1 ? [amount, 0n] : [0n, amount];
+      const contract = contracts[identifier];
+      const amounts: readonly [bigint, bigint] = indexSet === 1 ? [amount, 0n] : [0n, amount];
 
       if (this.predictAccount) {
-        const kernel = this.contracts.KERNEL.contract;
+        const kernel = contracts.KERNEL;
+        const encoded = encodeFunctionData({
+          abi: NegRiskAdapterAbi,
+          functionName: "redeemPositions",
+          args: [conditionId, amounts],
+        });
+        const calldata = this.encodeExecutionCalldata(this.addresses[identifier] as Address, encoded);
 
-        const args = [conditionId, amounts];
-        const encoded = codec.encodeFunctionData("redeemPositions", args);
-        const calldata = this.encodeExecutionCalldata(this.addresses[identifier], encoded);
-
-        return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+        return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
       } else {
-        return this.handleTransaction(contract.redeemPositions, conditionId, amounts);
+        return this.handleTransaction(() => contract.write.redeemPositions([conditionId, amounts]));
       }
     } else {
       const identifier = isYieldBearing ? "YIELD_BEARING_CONDITIONAL_TOKENS" : "CONDITIONAL_TOKENS";
-      const { contract, codec } = this.contracts[identifier];
+      const contract = contracts[identifier];
       const amounts = [BigInt(indexSet)];
 
       if (this.predictAccount) {
-        const kernel = this.contracts.KERNEL.contract;
+        const kernel = contracts.KERNEL;
+        const encoded = encodeFunctionData({
+          abi: ConditionalTokensAbi,
+          functionName: "redeemPositions",
+          args: [this.addresses.USDT as Address, zeroHash, conditionId, amounts],
+        });
+        const calldata = this.encodeExecutionCalldata(this.addresses[identifier] as Address, encoded);
 
-        const args = [this.addresses.USDT, ZeroHash, conditionId, amounts];
-        const encoded = codec.encodeFunctionData("redeemPositions", args);
-        const calldata = this.encodeExecutionCalldata(this.addresses[identifier], encoded);
-
-        return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+        return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
       } else {
-        return this.handleTransaction(contract.redeemPositions, this.addresses.USDT, ZeroHash, conditionId, amounts);
+        return this.handleTransaction(() =>
+          contract.write.redeemPositions([this.addresses.USDT as Address, zeroHash, conditionId, amounts]),
+        );
       }
     }
   }
@@ -633,7 +704,7 @@ export class OrderBuilder {
    * Both outcome positions must have equal amounts to merge.
    *
    * @param {MergePositionsOptions} options - The options for merging positions.
-   * @param {string} options.conditionId - The condition ID to merge positions for.
+   * @param {Hex} options.conditionId - The condition ID to merge positions for.
    * @param {bigint} options.amount - The amount of each outcome token to merge.
    * @param {boolean} options.isNegRisk - Whether this is a NegRisk market.
    * @param {boolean} options.isYieldBearing - Whether this is a yield-bearing market.
@@ -644,44 +715,47 @@ export class OrderBuilder {
   async mergePositions(options: MergePositionsOptions): Promise<TransactionResult> {
     const { conditionId, amount, isNegRisk, isYieldBearing } = options;
 
-    if (!this.contracts) {
+    if (!this.contracts || !this.walletClient) {
       throw new MissingSignerError();
     }
 
+    const contracts = this.contracts;
+
     if (isNegRisk) {
       const identifier = isYieldBearing ? "YIELD_BEARING_NEG_RISK_ADAPTER" : "NEG_RISK_ADAPTER";
-      const { contract, codec } = this.contracts[identifier];
+      const contract = contracts[identifier];
 
       if (this.predictAccount) {
-        const kernel = this.contracts.KERNEL.contract;
-        const encoded = codec.encodeFunctionData("mergePositions(bytes32,uint256)", [conditionId, amount]);
-        const calldata = this.encodeExecutionCalldata(this.addresses[identifier], encoded);
+        const kernel = contracts.KERNEL;
+        const encoded = encodeFunctionData({
+          abi: NegRiskAdapterAbi,
+          functionName: "mergePositions",
+          args: [conditionId, amount],
+        });
+        const calldata = this.encodeExecutionCalldata(this.addresses[identifier] as Address, encoded);
 
-        return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+        return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
       } else {
-        return this.handleTransaction(contract["mergePositions(bytes32,uint256)"], conditionId, amount);
+        return this.handleTransaction(() => contract.write.mergePositions([conditionId, amount]));
       }
     } else {
       const identifier = isYieldBearing ? "YIELD_BEARING_CONDITIONAL_TOKENS" : "CONDITIONAL_TOKENS";
-      const { contract, codec } = this.contracts[identifier];
-      const partition = [1n, 2n];
+      const contract = contracts[identifier];
+      const partition: readonly [bigint, bigint] = [1n, 2n];
 
       if (this.predictAccount) {
-        const kernel = this.contracts.KERNEL.contract;
+        const kernel = contracts.KERNEL;
+        const encoded = encodeFunctionData({
+          abi: ConditionalTokensAbi,
+          functionName: "mergePositions",
+          args: [this.addresses.USDT as Address, zeroHash, conditionId, partition, amount],
+        });
+        const calldata = this.encodeExecutionCalldata(this.addresses[identifier] as Address, encoded);
 
-        const args = [this.addresses.USDT, ZeroHash, conditionId, partition, amount];
-        const encoded = codec.encodeFunctionData("mergePositions", args);
-        const calldata = this.encodeExecutionCalldata(this.addresses[identifier], encoded);
-
-        return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+        return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
       } else {
-        return this.handleTransaction(
-          contract.mergePositions,
-          this.addresses.USDT,
-          ZeroHash,
-          conditionId,
-          partition,
-          amount,
+        return this.handleTransaction(() =>
+          contract.write.mergePositions([this.addresses.USDT as Address, zeroHash, conditionId, partition, amount]),
         );
       }
     }
@@ -692,24 +766,25 @@ export class OrderBuilder {
    *
    * @private
    * @async
-   * @param {string} message - The message to sign.
-   * @returns {Promise<string>} The signed message.
+   * @param {string | { raw: Hex }} message - The message to sign.
+   * @returns {Promise<Hex>} The signed message.
    *
    * @throws {MissingSignerError} If a `signer` or `predictAccount` was not provided when instantiating the `OrderBuilder`.
    */
-  async signPredictAccountMessage(message: string | { raw: string }): Promise<string> {
-    if (!this.signer || !this.predictAccount) {
+  async signPredictAccountMessage(message: string | { raw: Hex }): Promise<Hex> {
+    if (!this.walletClient || !this.predictAccount) {
       throw new MissingSignerError();
     }
 
-    const validatorAddress = this.addresses.ECDSA_VALIDATOR;
+    const validatorAddress = this.addresses.ECDSA_VALIDATOR as Address;
     const kernelDomain = KernelDomainByChainId[this.chainId];
 
     const messageHash = typeof message === "string" ? hashMessage(message) : message.raw;
     const digest = eip712WrapHash(messageHash, { ...kernelDomain, verifyingContract: this.predictAccount });
 
-    const messageBuffer = Buffer.from(digest.slice(2), "hex");
-    const signedMessage = await this.signer!.signMessage(messageBuffer);
+    const signedMessage = await this.walletClient.signMessage({
+      message: { raw: digest },
+    });
 
     return concat([concat(["0x01", validatorAddress]), signedMessage]);
   }
@@ -813,7 +888,7 @@ export class OrderBuilder {
       throw new InvalidExpirationError();
     }
 
-    const signer = data?.signer ?? this.signer!.address;
+    const signer = data?.signer ?? this.walletClient?.account?.address ?? zeroAddress;
     if (data?.maker && signer !== data.maker) {
       throw new MakerSignerMismatchError();
     }
@@ -822,7 +897,7 @@ export class OrderBuilder {
       salt: String(data.salt ?? this.generateOrderSalt()),
       maker: this.predictAccount ?? data?.maker ?? signer,
       signer: this.predictAccount ?? signer,
-      taker: data.taker ?? ZeroAddress,
+      taker: data.taker ?? zeroAddress,
       tokenId: String(data.tokenId),
       makerAmount: String(data.makerAmount),
       takerAmount: String(data.takerAmount),
@@ -875,10 +950,10 @@ export class OrderBuilder {
    * @returns {Promise<SignedOrder>} The signed order.
    *
    * @throws {MissingSignerError} If a `signer` was not provided when instantiating the `OrderBuilder`.
-   * @throws {FailedOrderSignError} If ethers's `signTypedData` failed. See `cause` for more details.
+   * @throws {FailedOrderSignError} If viem's `signTypedData` failed. See `cause` for more details.
    */
   async signTypedDataOrder(typedData: EIP712TypedData): Promise<SignedOrder> {
-    if (!this.signer) {
+    if (!this.walletClient) {
       throw new MissingSignerError();
     }
 
@@ -892,7 +967,30 @@ export class OrderBuilder {
 
         return { ...order, signature };
       } else {
-        const signature = await this.signer.signTypedData(typedData.domain, typedDataTypes, typedData.message);
+        const signature = await this.walletClient.signTypedData({
+          domain: {
+            name: typedData.domain.name as string,
+            version: typedData.domain.version as string,
+            chainId: BigInt(typedData.domain.chainId as number),
+            verifyingContract: typedData.domain.verifyingContract as Address,
+          },
+          types: typedDataTypes as Record<string, readonly { name: string; type: string }[]>,
+          primaryType: "Order",
+          message: {
+            salt: BigInt(order.salt),
+            maker: order.maker as Address,
+            signer: order.signer as Address,
+            taker: order.taker as Address,
+            tokenId: BigInt(order.tokenId),
+            makerAmount: BigInt(order.makerAmount),
+            takerAmount: BigInt(order.takerAmount),
+            expiration: BigInt(order.expiration),
+            nonce: BigInt(order.nonce),
+            feeRateBps: BigInt(order.feeRateBps),
+            side: order.side,
+            signatureType: order.signatureType,
+          },
+        });
 
         return { ...order, signature };
       }
@@ -905,15 +1003,39 @@ export class OrderBuilder {
    * Builds the typed data hash.
    *
    * @param {EIP712TypedData} typedData - The typed data to hash.
-   * @returns {string} The hash of the typed data.
+   * @returns {Hex} The hash of the typed data.
    *
-   * @throws {FailedTypedDataEncoderError} If ethers's `hashTypedData` failed. See `cause` for more details.
+   * @throws {FailedTypedDataEncoderError} If viem's `hashTypedData` failed. See `cause` for more details.
    */
-  buildTypedDataHash(typedData: EIP712TypedData): string {
+  buildTypedDataHash(typedData: EIP712TypedData): Hex {
     const { EIP712Domain: _, ...typedDataTypes } = typedData.types;
+    const order = typedData.message as unknown as Order;
 
     try {
-      return TypedDataEncoder.hash(typedData.domain, typedDataTypes, typedData.message);
+      return hashTypedData({
+        domain: {
+          name: typedData.domain.name as string,
+          version: typedData.domain.version as string,
+          chainId: BigInt(typedData.domain.chainId as number),
+          verifyingContract: typedData.domain.verifyingContract as Address,
+        },
+        types: typedDataTypes as Record<string, readonly { name: string; type: string }[]>,
+        primaryType: "Order",
+        message: {
+          salt: BigInt(order.salt),
+          maker: order.maker as Address,
+          signer: order.signer as Address,
+          taker: order.taker as Address,
+          tokenId: BigInt(order.tokenId),
+          makerAmount: BigInt(order.makerAmount),
+          takerAmount: BigInt(order.takerAmount),
+          expiration: BigInt(order.expiration),
+          nonce: BigInt(order.nonce),
+          feeRateBps: BigInt(order.feeRateBps),
+          side: order.side,
+          signatureType: order.signatureType,
+        },
+      });
     } catch (error) {
       throw new FailedTypedDataEncoderError(error as Error);
     }
@@ -975,8 +1097,8 @@ export class OrderBuilder {
    *
    * @param {boolean} isNegRisk - Whether to set approval for the Neg Risk CTF Exchange.
    * @param {boolean} isYieldBearing - Whether to set approval for the yield-bearing exchange.
-   * @param {bigint} [minAmount=MaxInt256] - The minimum amount of USDT tokens to approve for.
-   * @param {bigint} [maxAmount=MaxUint256] - The maximum amount of USDT tokens to approve for.
+   * @param {bigint} [minAmount=maxInt256] - The minimum amount of USDT tokens to approve for.
+   * @param {bigint} [maxAmount=maxUint256] - The maximum amount of USDT tokens to approve for.
    * @returns {Promise<TransactionResult>} The result of the approval transaction.
    *
    * @throws {MissingSignerError} If a `signer` was not provided when instantiating the `OrderBuilder`.
@@ -984,8 +1106,8 @@ export class OrderBuilder {
   async setCtfExchangeAllowance(
     isNegRisk: boolean,
     isYieldBearing: boolean,
-    minAmount: bigint = MaxInt256,
-    maxAmount: bigint = MaxUint256,
+    minAmount: bigint = maxInt256,
+    maxAmount: bigint = maxUint256,
   ): Promise<TransactionResult> {
     const identifier = this.getExchangeIdentifier(isNegRisk, isYieldBearing);
     const { allowance, approve } = this.getApprovalOps(identifier, "ERC20");
@@ -1039,24 +1161,22 @@ export class OrderBuilder {
    * Validates the token IDs against the CTF Exchange or Neg Risk CTF Exchange based on the `isNegRisk` flag.
    *
    * @async
-   * @param {BigNumberish[]} tokenIds - The token IDs to validate.
+   * @param {bigint[]} tokenIds - The token IDs to validate.
    * @param {boolean} isNegRisk - Whether the order is for a multi-outcome market.
    * @param {boolean} isYieldBearing - Whether the order is for a market that has yield enabled.
    * @returns {Promise<boolean>} Whether the token IDs are valid.
    *
    * @throws {MissingSignerError} If a `signer` was not provided when instantiating the `OrderBuilder`.
    */
-  async validateTokenIds(tokenIds: BigNumberish[], isNegRisk: boolean, isYieldBearing: boolean): Promise<boolean> {
+  async validateTokenIds(tokenIds: bigint[], isNegRisk: boolean, isYieldBearing: boolean): Promise<boolean> {
     if (!this.contracts) {
       throw new MissingSignerError();
     }
 
-    const multicall = this.contracts.multicall;
     const identifier = this.getExchangeIdentifier(isNegRisk, isYieldBearing);
-    const validations = tokenIds.map((tokenId) => {
-      const exchange = multicall[identifier] as { contract: CTFExchange | NegRiskCtfExchange; codec: Interface };
-      return exchange.contract.validateTokenId(tokenId);
-    });
+    const contract = this.contracts[identifier] as CTFExchangeContract | NegRiskCtfExchangeContract;
+
+    const validations = tokenIds.map((tokenId) => contract.read.validateTokenId([tokenId]));
 
     const results = await Promise.allSettled(validations);
     return results.every((result) => result.status === "fulfilled");
@@ -1074,17 +1194,18 @@ export class OrderBuilder {
    * @throws {InvalidNegRiskConfig} If the token IDs are invalid for the selected CTF Exchange.
    */
   async cancelOrders(orders: Order[], options: CancelOrdersOptions): Promise<TransactionResult> {
-    const orderStructs = orders as OrderStruct[];
-    if (orderStructs.length === 0) {
+    if (orders.length === 0) {
       return { success: true };
     }
 
-    if (!this.contracts) {
+    if (!this.contracts || !this.walletClient) {
       throw new MissingSignerError();
     }
 
+    const contracts = this.contracts;
+
     if (options?.withValidation ?? true) {
-      const tokenIds = orderStructs.map((order) => order.tokenId);
+      const tokenIds = orders.map((order) => BigInt(order.tokenId));
       const isValid = await this.validateTokenIds(tokenIds, options.isNegRisk, options.isYieldBearing);
 
       if (!isValid) {
@@ -1093,20 +1214,37 @@ export class OrderBuilder {
     }
 
     const identifier = this.getExchangeIdentifier(options.isNegRisk, options.isYieldBearing);
-    const { contract, codec } = this.contracts[identifier] as {
-      contract: CTFExchange | NegRiskCtfExchange;
-      codec: Interface;
-    };
-    const address = this.addresses[identifier];
+    const contract = contracts[identifier] as CTFExchangeContract | NegRiskCtfExchangeContract;
+    const address = this.addresses[identifier] as Address;
+
+    // Convert orders to the format expected by the contract
+    const orderStructs = orders.map((order) => ({
+      salt: BigInt(order.salt),
+      maker: order.maker as Address,
+      signer: order.signer as Address,
+      taker: order.taker as Address,
+      tokenId: BigInt(order.tokenId),
+      makerAmount: BigInt(order.makerAmount),
+      takerAmount: BigInt(order.takerAmount),
+      expiration: BigInt(order.expiration),
+      nonce: BigInt(order.nonce),
+      feeRateBps: BigInt(order.feeRateBps),
+      side: order.side,
+      signatureType: order.signatureType,
+    }));
 
     if (this.predictAccount) {
-      const kernel = this.contracts.KERNEL.contract;
-      const encoded = codec.encodeFunctionData("cancelOrders", [orderStructs]);
+      const kernel = contracts.KERNEL;
+      const encoded = encodeFunctionData({
+        abi: CTFExchangeAbi,
+        functionName: "cancelOrders",
+        args: [orderStructs],
+      });
       const calldata = this.encodeExecutionCalldata(address, encoded);
 
-      return this.handleTransaction(kernel.execute, this.executionMode, calldata);
+      return this.handleTransaction(() => kernel.write.execute([this.executionMode, calldata]));
     } else {
-      return this.handleTransaction(contract.cancelOrders, orderStructs);
+      return this.handleTransaction(() => contract.write.cancelOrders([orderStructs]));
     }
   }
 }

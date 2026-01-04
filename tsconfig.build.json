@@ -2,9 +2,12 @@
   "extends": "./tsconfig.json",
   "types": ["node"],
   "include": ["src/**/*.ts", "src/**/*.json"],
-  "exclude": ["**/*.test.ts"],
+  "exclude": ["**/*.test.ts", "node_modules"],
   "compilerOptions": {
     "rootDir": "./src",
-    "outDir": "./dist"
+    "outDir": "./dist",
+    "skipLibCheck": true,
+    "lib": ["ES2022", "DOM"],
+    "noUncheckedIndexedAccess": false
   }
 }

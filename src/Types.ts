@@ -1,19 +1,10 @@
 import type { Side, SignatureType } from "./Constants";
-import type {
-  ConditionalTokens,
-  CTFExchange,
-  NegRiskAdapter,
-  NegRiskCtfExchange,
-  ECDSAValidator,
-  ERC20,
-  Kernel,
-} from "./typechain";
-import type { ContractTransactionReceipt, Interface } from "ethers";
+import type { Address as ViemAddress, Hash, TransactionReceipt, Hex, Abi } from "viem";
 
 export type LogLevel = "ERROR" | "WARN" | "INFO" | "DEBUG";
 
 export type BigIntString = string;
-export type Address = string;
+export type Address = ViemAddress;
 
 export type Currency = "USDT";
 export type OrderStrategy = "MARKET" | "LIMIT";
@@ -176,7 +167,7 @@ export interface SignedOrder extends Order {
   /**
    * The order signature
    */
-  signature: string;
+  signature: Hex;
 }
 
 export interface BuildOrderInput {
@@ -235,30 +226,13 @@ export interface Book {
 }
 
 /**
- * Contracts
+ * Contract ABIs - exported from abis folder
  */
+export type ContractAbi = Abi;
 
-export interface Contracts {
-  YIELD_BEARING_CTF_EXCHANGE: { contract: CTFExchange; codec: Interface };
-  YIELD_BEARING_NEG_RISK_CTF_EXCHANGE: { contract: NegRiskCtfExchange; codec: Interface };
-  YIELD_BEARING_NEG_RISK_ADAPTER: { contract: NegRiskAdapter; codec: Interface };
-  YIELD_BEARING_CONDITIONAL_TOKENS: { contract: ConditionalTokens; codec: Interface };
-  YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS: { contract: ConditionalTokens; codec: Interface };
-
-  CTF_EXCHANGE: { contract: CTFExchange; codec: Interface };
-  NEG_RISK_CTF_EXCHANGE: { contract: NegRiskCtfExchange; codec: Interface };
-  NEG_RISK_ADAPTER: { contract: NegRiskAdapter; codec: Interface };
-  CONDITIONAL_TOKENS: { contract: ConditionalTokens; codec: Interface };
-  NEG_RISK_CONDITIONAL_TOKENS: { contract: ConditionalTokens; codec: Interface };
-
-  USDT: { contract: ERC20; codec: Interface };
-  KERNEL: { contract: Kernel; codec: Interface };
-  ECDSA_VALIDATOR: { contract: ECDSAValidator; codec: Interface };
-}
-
-export interface MulticallContracts extends Contracts {
-  multicall: Contracts;
-}
+/**
+ * Approval types
+ */
 
 export interface Erc1155Approval {
   /**
@@ -321,13 +295,13 @@ export interface SetApprovalsResult {
 
 export type TransactionSuccess = {
   success: true;
-  receipt?: ContractTransactionReceipt;
+  receipt?: TransactionReceipt;
 };
 
 export type TransactionFail = {
   success: false;
   cause?: Error;
-  receipt?: ContractTransactionReceipt | null;
+  receipt?: TransactionReceipt | null;
 };
 
 export type TransactionResult = TransactionSuccess | TransactionFail;
@@ -349,7 +323,7 @@ export interface CancelOrdersOptions {
 }
 
 export interface RedeemPositionsOptions {
-  conditionId: string;
+  conditionId: Hex;
   indexSet: 1 | 2;
   isNegRisk: boolean;
   isYieldBearing: boolean;
@@ -358,7 +332,7 @@ export interface RedeemPositionsOptions {
 }
 
 export interface MergePositionsOptions {
-  conditionId: string;
+  conditionId: Hex;
   amount: bigint;
   isNegRisk: boolean;
   isYieldBearing: boolean;

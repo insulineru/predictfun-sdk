@@ -1,4 +1,4 @@
-import type { ContractTransactionResponse } from "ethers";
+import type { Hash, TransactionReceipt } from "viem";
 
 /**
  * Type utils
@@ -13,7 +13,10 @@ export type Optional<T, K extends keyof T> = Pretty<Pick<Partial<T>, K> & Omit<T
 
 export type NonEmptyArray<T> = [T, ...T[]];
 
-export interface ContractFunction<Args extends unknown[]> {
-  (...args: Args): Promise<ContractTransactionResponse>;
-  estimateGas: (...args: Args) => Promise<bigint>;
+/**
+ * Transaction result type for write operations.
+ */
+export interface TransactionResult {
+  hash: Hash;
+  receipt: TransactionReceipt;
 }
